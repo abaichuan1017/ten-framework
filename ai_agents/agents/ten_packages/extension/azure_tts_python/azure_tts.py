@@ -13,6 +13,12 @@ except ImportError:
     from utils import encrypting_serializer
 
 
+class AzureSynthesisError(RuntimeError):
+    def __init__(self, code: speechsdk.CancellationErrorCode):
+        super().__init__(f"Azure canceled synthesis: {code.name}")
+        self.code = code
+
+
 class AzureTTSParams(BaseModel):
     """
     Speech_LogFilename: str
@@ -210,6 +216,11 @@ class AzureTTS:
             buffer = bytes(self.chunk_size)
             filled_size = stream.read_data(buffer)
             if filled_size == 0:
+                # A canceled stream also returns zero bytes at EOF.
+                if stream.status == speechsdk.StreamStatus.Canceled:
+                    raise AzureSynthesisError(
+                        stream.cancellation_details.error_code
+                    )
                 break
             yield buffer[:filled_size]
 

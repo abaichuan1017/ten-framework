@@ -5,7 +5,6 @@
 #
 import asyncio
 import time
-import traceback
 from pathlib import Path
 from typing_extensions import override
 
@@ -13,25 +12,12 @@ from ten_ai_base.dumper import Dumper
 from ten_ai_base.message import (
     ModuleError,
     ModuleErrorCode,
+    ModuleErrorVendorInfo,
     TTSAudioEndReason,
 )
 from ten_ai_base.struct import TTSTextInput
 from ten_ai_base.tts2 import AsyncTTS2BaseExtension
 from ten_ai_base.const import LOG_CATEGORY_KEY_POINT, LOG_CATEGORY_VENDOR
-
-# Try to import RequestState for state checking, fallback if not available
-try:
-    from ten_ai_base.tts2 import RequestState
-except ImportError:
-    # Older version without RequestState export, create local enum
-    from enum import Enum
-
-    class RequestState(Enum):
-        QUEUED = "queued"
-        PROCESSING = "processing"
-        FINALIZING = "finalizing"
-        COMPLETED = "completed"
-
 
 from ten_runtime import (
     AsyncTenEnv,
@@ -39,7 +25,7 @@ from ten_runtime import (
 
 import azure.cognitiveservices.speech as speechsdk
 from .config import AzureTTSConfig
-from .azure_tts import AzureTTS
+from .azure_tts import AzureSynthesisError, AzureTTS
 
 
 class AzureTTSExtension(AsyncTTS2BaseExtension):
@@ -49,13 +35,13 @@ class AzureTTSExtension(AsyncTTS2BaseExtension):
         self.client: AzureTTS | None = None
 
         self.current_request_id: str | None = None
-        self.request_start_ts: float = 0
-        self.first_chunk_ts: float = 0
+        self.first_chunk_ts: float | None = None
         self.audio_dumper: Dumper | dict[str, Dumper] | None = None
         self.flush_request_id: str | None = None
         self.last_end_request_id: str | None = None
-        self.audio_start_sent: set[str] = set()
-        self.request_total_audio_duration: int = 0
+        self.last_end_reason = TTSAudioEndReason.REQUEST_END
+        self.request_audio_bytes = 0
+        self.request_failed = False
         self.request_done: asyncio.Event = asyncio.Event()
         self.request_task: asyncio.Task | None = None
         self.request_done.set()
@@ -103,10 +89,10 @@ class AzureTTSExtension(AsyncTTS2BaseExtension):
             )
 
     async def _wait_until_connected(self, timeout: float = 30.0) -> None:
-        start_time = time.time()
+        start_time = time.monotonic()
         while not self.client.is_connected:
             await asyncio.sleep(0.1)
-            if time.time() - start_time > timeout:
+            if time.monotonic() - start_time > timeout:
                 raise TimeoutError(
                     f"wait for connected to the speech service timeout: {timeout}s"
                 )
@@ -131,132 +117,111 @@ class AzureTTSExtension(AsyncTTS2BaseExtension):
         self.ten_env.log_info(
             f"cancel_tts current_request_id: {self.current_request_id}"
         )
-        if self.current_request_id is not None:
-            self.flush_request_id = self.current_request_id
+        request_id = self.current_request_id
+        if request_id is None:
+            return
+
+        self.flush_request_id = request_id
         if self.request_task is not None:
             self.request_task.cancel()
         await self.request_done.wait()
 
-        # Send audio_end and finish request
-        if self.current_request_id and self.first_chunk_ts > 0:
+        if self.current_request_id == request_id:
             await self.handle_completed_request(TTSAudioEndReason.INTERRUPTED)
 
     async def handle_completed_request(self, reason: TTSAudioEndReason):
-        """
-        Handle completion of a request with proper cleanup.
-        Sends audio_end and calls finish_request to complete state transition.
-        """
-        if self.current_request_id is None:
+        request_id = self.current_request_id
+        if request_id is None or request_id == self.last_end_request_id:
             return
+        self.last_end_request_id = request_id
 
-        # Update completion tracking
-        self.last_end_request_id = self.current_request_id
-
-        # Flush audio dumper if enabled
-        if self.config.dump and isinstance(self.audio_dumper, dict):
-            dumper = self.audio_dumper.get(self.current_request_id)
+        if isinstance(self.audio_dumper, dict):
+            dumper = self.audio_dumper.pop(request_id, None)
             if dumper:
-                await dumper.stop()
+                try:
+                    await dumper.stop()
+                except OSError as exc:
+                    self.ten_env.log_warn(f"Failed to close audio dump: {exc}")
 
-        # Calculate metrics
-        request_event_interval = 0
-        if self.first_chunk_ts > 0:
-            request_event_interval = int(
-                (time.time() - self.first_chunk_ts) * 1000
+        if request_id == self.flush_request_id:
+            reason = TTSAudioEndReason.INTERRUPTED
+        self.last_end_reason = reason
+        duration = 0
+        if self.request_audio_bytes:
+            duration = self._calculate_audio_duration(
+                self.request_audio_bytes,
+                self.synthesize_audio_sample_rate(),
+                self.synthesize_audio_channels(),
+                self.synthesize_audio_sample_width(),
             )
-
-        # Send audio_end
-        await self.send_tts_audio_end(
-            request_id=self.current_request_id,
-            request_event_interval_ms=request_event_interval,
-            request_total_audio_duration_ms=self.request_total_audio_duration,
-            reason=reason,
-        )
-
-        # Complete state transition
-        await self.finish_request(
-            request_id=self.current_request_id,
-            reason=reason,
-        )
-
-        # Reset timing state
-        self.first_chunk_ts = 0
-
-        # Clean up audio_start_sent tracking
-        self.audio_start_sent.discard(self.current_request_id)
-
-    async def _async_synthesize(self, text_input: TTSTextInput):
-        assert self.client is not None
-        text = text_input.text
-        request_id = text_input.request_id
-        text_input_end = text_input.text_input_end
-
-        is_new_request = self.current_request_id != request_id
-        self.current_request_id = request_id
-        if is_new_request:
-            self.request_total_audio_duration = 0
-            self.request_start_ts = time.time()
+        interval = 0
+        if self.first_chunk_ts is not None:
+            interval = int((time.monotonic() - self.first_chunk_ts) * 1000)
 
         try:
-            received_first_chunk = False
-            if len(text.strip()) == 0:
-                raise ValueError("text is empty")
+            await self.send_tts_audio_end(
+                request_id=request_id,
+                request_event_interval_ms=interval,
+                request_total_audio_duration_ms=duration,
+                reason=reason,
+            )
+        finally:
+            self.current_request_id = None
+            self.first_chunk_ts = None
+            self.request_audio_bytes = 0
+            self.request_failed = False
+            self.leftover_bytes = b""
+
+            # The base class owns queue and state cleanup during a flush.
+            if request_id != self.flush_request_id:
+                await self.finish_request(request_id=request_id, reason=reason)
+
+    async def _async_synthesize(self, text_input: TTSTextInput):
+        text = text_input.text
+        request_id = text_input.request_id
+        if not text.strip():
+            return
+
+        try:
+            if self.client is None:
+                raise RuntimeError("Azure TTS client unavailable")
+            await self._wait_until_connected()
+            # Reject unsupported formats before forwarding or counting PCM.
+            self.synthesize_audio_sample_rate()
+            request_start = time.monotonic()
             async for chunk in await self.client.synthesize_with_retry(
                 text, max_retries=5, retry_delay=1.0
             ):
-                # calculate audio duration
-                duration = self._calculate_audio_duration(
-                    len(chunk),
-                    self.synthesize_audio_sample_rate(),
-                    self.synthesize_audio_channels(),
-                    self.synthesize_audio_sample_width(),
-                )
-                self.ten_env.log_debug(
-                    f"receive_audio: duration: {duration}ms of request_id: {self.current_request_id}",
-                    category=LOG_CATEGORY_VENDOR,
-                )
-
-                if not received_first_chunk:
-                    received_first_chunk = True
-                    # Only send tts_audio_start if not already sent for this request_id
-                    if request_id not in self.audio_start_sent:
-                        await self.send_tts_audio_start(request_id)
-                        self.audio_start_sent.add(request_id)
-                        if is_new_request:
-                            # send ttfb metrics for new request
-                            self.first_chunk_ts = time.time()
-                            elapsed_time = int(
-                                (self.first_chunk_ts - self.request_start_ts)
-                                * 1000
-                            )
-                            await self.send_tts_ttfb_metrics(
-                                request_id=request_id,
-                                ttfb_ms=elapsed_time,
-                                extra_metadata={
-                                    "voice_name": self.client.speech_config.speech_synthesis_voice_name,
-                                },
-                            )
-
                 if request_id == self.flush_request_id:
-                    # flush request, break current synthesize task
-                    break
+                    return
+                if not chunk:
+                    continue
 
-                self.request_total_audio_duration += duration
-                # send audio data to output
-                self.ten_env.log_debug(
-                    f"vendor_status: Sending audio data for request ID: {request_id}",
-                    category=LOG_CATEGORY_VENDOR,
-                )
+                if self.first_chunk_ts is None:
+                    self.first_chunk_ts = time.monotonic()
+                    await self.send_tts_audio_start(request_id)
+                    await self.send_tts_ttfb_metrics(
+                        request_id=request_id,
+                        ttfb_ms=int(
+                            (self.first_chunk_ts - request_start) * 1000
+                        ),
+                        extra_metadata={
+                            "voice_name": self.client.speech_config.speech_synthesis_voice_name,
+                        },
+                    )
+
+                # The base buffers incomplete PCM samples across chunks.
+                combined = self.leftover_bytes + chunk
                 await self.send_tts_audio_data(chunk)
+                emitted = combined[: len(combined) - len(self.leftover_bytes)]
+                self.request_audio_bytes += len(emitted)
 
                 # dump audio data to file
                 assert self.config is not None
                 if self.config.dump:
                     assert isinstance(self.audio_dumper, dict)
                     _dumper = self.audio_dumper.get(request_id)
-                    if _dumper is not None:
-                        await _dumper.push_bytes(chunk)
-                    else:
+                    if _dumper is None:
                         dump_file_path = Path(self.config.dump_path)
                         dump_file_path = (
                             dump_file_path / f"azure_tts_in_{request_id}.pcm"
@@ -264,76 +229,64 @@ class AzureTTSExtension(AsyncTTS2BaseExtension):
                         dump_file_path.parent.mkdir(parents=True, exist_ok=True)
                         _dumper = Dumper(str(dump_file_path))
                         await _dumper.start()
-                        await _dumper.push_bytes(chunk)
                         self.audio_dumper[request_id] = _dumper
-        except asyncio.CancelledError:
-            # interrupt by cancel_tts
-            pass
-        except ValueError:
-            pass
-        except Exception as e:
-            self.ten_env.log_error(
-                f"vendor_status: Error in request_tts: {traceback.format_exc()}. text: {text}",
-                category=LOG_CATEGORY_VENDOR,
-            )
+                    await _dumper.push_bytes(emitted)
+        except Exception as exc:
+            if request_id == self.flush_request_id:
+                return
+            # A failed segment still affects the outcome of a later final input.
+            self.request_failed = True
+            code = ModuleErrorCode.NON_FATAL_ERROR
+            vendor_info = ModuleErrorVendorInfo(vendor=self.vendor())
+            message = f"Azure TTS synthesis failed: {type(exc).__name__}"
+            if isinstance(exc, AzureSynthesisError):
+                vendor_info.code = exc.code.name
+                message = str(exc)
+                if exc.code in (
+                    speechsdk.CancellationErrorCode.AuthenticationFailure,
+                    speechsdk.CancellationErrorCode.Forbidden,
+                ):
+                    code = ModuleErrorCode.FATAL_ERROR
             await self.send_tts_error(
                 request_id,
                 ModuleError(
-                    message=str(e),
+                    message=message,
                     module="tts",
-                    code=ModuleErrorCode.NON_FATAL_ERROR.value,
+                    code=code.value,
+                    vendor_info=vendor_info,
                 ),
             )
 
-            # Check if we've received text_input_end (state is FINALIZING)
-            has_received_text_input_end = False
-            if request_id and request_id in self.request_states:
-                if self.request_states[request_id] == RequestState.FINALIZING:
-                    has_received_text_input_end = True
-
-            # If text_input_end was received, send audio_end and finish request
-            if has_received_text_input_end:
-                await self.handle_completed_request(TTSAudioEndReason.ERROR)
-
-        if (
-            text_input_end or request_id == self.flush_request_id
-        ) and self.first_chunk_ts > 0:
-            reason = TTSAudioEndReason.REQUEST_END
-            if request_id == self.flush_request_id:
-                reason = TTSAudioEndReason.INTERRUPTED
-
-            await self.handle_completed_request(reason)
-
     @override
     async def request_tts(self, t: TTSTextInput) -> None:
-        try:
-            await self._wait_until_connected()
-        except Exception:
-            self.ten_env.log_error(
-                "vendor_status: tts client connection failed, ignoring TTS request",
-                category=LOG_CATEGORY_VENDOR,
-            )
-            return
-        # check if request_id is flushed
-        if t.request_id == self.flush_request_id:
-            self.ten_env.log_debug(
-                f"Request ID {t.request_id} was flushed, ignoring TTS request"
-            )
-            return
-
-        if t.request_id == self.last_end_request_id:
-            self.ten_env.log_debug(
-                f"Request ID {t.request_id} was ended, ignoring TTS request"
+        if t.request_id in (self.flush_request_id, self.last_end_request_id):
+            # The queue can select a late segment again. Release it without
+            # sending another audio end.
+            await self.finish_request(
+                request_id=t.request_id,
+                reason=(
+                    TTSAudioEndReason.INTERRUPTED
+                    if t.request_id == self.flush_request_id
+                    else self.last_end_reason
+                ),
             )
             return
 
+        self.current_request_id = t.request_id
+        self.request_done.clear()
         try:
-            self.request_done.clear()
             self.request_task = asyncio.create_task(self._async_synthesize(t))
             await self.request_task
+            # Keep finalization outside the task that cancel_tts can cancel.
+            if t.text_input_end and t.request_id != self.flush_request_id:
+                await self.handle_completed_request(
+                    TTSAudioEndReason.ERROR
+                    if self.request_failed
+                    else TTSAudioEndReason.REQUEST_END
+                )
         finally:
-            self.request_done.set()
             self.request_task = None
+            self.request_done.set()
 
     def synthesize_audio_sample_rate(self) -> int:
         if self.config is None:
@@ -383,5 +336,4 @@ class AzureTTSExtension(AsyncTTS2BaseExtension):
         - Duration in milliseconds (rounded down to nearest int)
         """
         bytes_per_second = sample_rate * channels * sample_width
-        duration_seconds = bytes_length / bytes_per_second
-        return int(duration_seconds * 1000)
+        return bytes_length * 1000 // bytes_per_second
